@@ -1,0 +1,254 @@
+/**
+ ******************************************************************************
+ * @file           : menu.c
+ * @brief          : 菜单状态机实现（消息驱动）
+ * @author         :
+ * @date           : 2026-06-08
+ * @version        : V2.0
+ * @description    : 根据接收到的按键消息改变菜单状态和光标位置，
+ *                   显示刷新由外部调用或内部定时刷新
+ ******************************************************************************
+ */
+
+#include "menu.h"
+#include "bsp_oled.h"
+#include <string.h>
+#include <stdio.h>
+
+/* 内部变量 */
+static MenuState_t s_state = MENU_MAIN_IDLE;
+static uint8_t s_mainCursor = 0;      // 主菜单光标 0~3
+static uint8_t s_settingCursor = 0;    // 设置菜单光标 0~4
+//static char s_lines[4][32];
+/* OLED显示缓冲区 */
+static char s_line0[32], s_line1[32], s_line2[32], s_line3[32];
+
+/* 刷新OLED（内部调用） */
+static void refreshDisplay(void)
+{
+    OLED_Clear();
+    OLED_DrawMixedString(0, 0,  s_line0, 16, 1);
+    OLED_DrawMixedString(0, 16, s_line1, 16, 1);
+    OLED_DrawMixedString(0, 32, s_line2, 16, 1);
+    OLED_DrawMixedString(0, 48, s_line3, 16, 1);
+    OLED_Update();
+}
+
+/* 显示主菜单 */
+/* 显示主菜单（垂直滚动，每次显示三个菜单项）*/
+static void showMainMenu(void)
+{
+    const char *items[] = {"1.开始考勤", "2.信息采集", "3.考勤记录", "4.系统设置"};
+    
+    // 标题行
+    snprintf(s_line0, sizeof(s_line0), "==== 主菜单 ====");
+    
+    // 计算要显示的三行菜单项的起始索引
+    uint8_t start = 0;
+    if (s_mainCursor >= 2) {
+        start = s_mainCursor - 1;   // 让当前项显示在中间行
+    }
+    // 边界保护：确保 start + 2 < 4
+    if (start + 2 > 3) {
+        start = 1;  // 最后一项时，显示索引1,2,3
+    }
+    
+    // 清空三行缓冲区
+    memset(s_line1, 0, sizeof(s_line1));
+    memset(s_line2, 0, sizeof(s_line2));
+    memset(s_line3, 0, sizeof(s_line3));
+    
+    // 填充三行
+    for (int i = 0; i < 3; i++) {
+        uint8_t idx = start + i;
+        if (idx < 4) {
+            char prefix = (idx == s_mainCursor) ? '>' : ' ';
+            char *line = (i == 0) ? s_line1 : (i == 1) ? s_line2 : s_line3;
+            snprintf(line, 32, "%c%s", prefix, items[idx]);
+        }
+    }
+    
+    refreshDisplay();
+}
+//static void showMainMenu(void)
+//{
+//    snprintf(s_line0, sizeof(s_line0), "==== 主菜单 ====");
+//    const char *items[] = {"1.开始考勤", "2.信息采集", "3.考勤记录", "4.系统设置"};
+//    
+//    // 清空行
+//    memset(s_line1, 0, sizeof(s_line1));
+//    memset(s_line2, 0, sizeof(s_line2));
+//    memset(s_line3, 0, sizeof(s_line3));
+//    
+//    for(int i=0; i<4; i++) {
+//        char prefix = (i == s_mainCursor) ? '>' : ' ';
+//        snprintf(s_line1 + i*16, 16, "%c%s", prefix, items[i]);
+//    }
+//    refreshDisplay();
+//}
+
+///* 显示设置菜单（外部需传入配置值） */
+//void Menu_ShowSettings(uint8_t autoMode, uint8_t voiceEnable)
+//{
+//    snprintf(s_line0, sizeof(s_line0), "系统设置");
+//    const char *items[] = {"定时考勤", "语音播报", "清空记录", "时间设置", "返回上级"};
+//    
+//    memset(s_line1, 0, sizeof(s_line1));
+//    for(int i=0; i<5; i++) {
+//        char prefix = (i == s_settingCursor) ? '>' : ' ';
+//        if(i == 0)
+//            snprintf(s_line1 + i*16, 16, "%c%s:%s", prefix, items[i], autoMode ? "开" : "关");
+//        else if(i == 1)
+//            snprintf(s_line1 + i*16, 16, "%c%s:%s", prefix, items[i], voiceEnable ? "开" : "关");
+//        else
+//            snprintf(s_line1 + i*16, 16, "%c%s", prefix, items[i]);
+//    }
+//    refreshDisplay();
+//}
+/* 显示设置菜单（垂直滚动，每次显示三个设置项）*/
+void Menu_ShowSettings(uint8_t autoMode, uint8_t voiceEnable)
+{
+    const char *items[] = {"定时考勤", "语音播报", "清空记录", "时间设置", "返回上级"};
+    
+    // 标题行
+    snprintf(s_line0, sizeof(s_line0), "系统设置");
+    
+    // 计算显示起始索引（让当前光标项尽量显示在中间行）
+    uint8_t start = 0;
+    if (s_settingCursor >= 2) {
+        start = s_settingCursor - 1;
+    }
+    // 边界保护：确保 start + 2 <= 4（索引0~4）
+    if (start + 2 > 4) {
+        start = 2;  // 最后两项时，显示索引2,3,4
+    }
+    
+    // 清空三行缓冲区
+    memset(s_line1, 0, sizeof(s_line1));
+    memset(s_line2, 0, sizeof(s_line2));
+    memset(s_line3, 0, sizeof(s_line3));
+    
+    // 填充三行
+    for (int i = 0; i < 3; i++) {
+        uint8_t idx = start + i;
+        if (idx < 5) {
+            char prefix = (idx == s_settingCursor) ? '>' : ' ';
+            char *line = (i == 0) ? s_line1 : (i == 1) ? s_line2 : s_line3;
+            if (idx == 0) {   // 定时考勤
+                snprintf(line, 32, "%c%s:%s", prefix, items[idx], autoMode ? "开" : "关");
+            } else if (idx == 1) { // 语音播报
+                snprintf(line, 32, "%c%s:%s", prefix, items[idx], voiceEnable ? "开" : "关");
+            } else {
+                snprintf(line, 32, "%c%s", prefix, items[idx]);
+            }
+        }
+    }
+    
+    refreshDisplay();
+}
+
+/* 显示待机界面（由外部提供时间、模式） */
+void Menu_ShowIdle(const char *timeStr, const char *modeStr)
+{
+    snprintf(s_line0, sizeof(s_line0), "蓝牙考勤系统");
+    snprintf(s_line1, sizeof(s_line1), "%s", timeStr);
+    snprintf(s_line2, sizeof(s_line2), "模式:%s", modeStr);
+    snprintf(s_line3, sizeof(s_line3), "[确认进入菜单]");
+    refreshDisplay();
+}
+
+/* 刷新显示（根据当前状态） */
+void Menu_RefreshDisplay(void)
+{
+    switch(s_state) {
+        case MENU_MAIN_IDLE:
+            break;
+        case MENU_MAIN:
+            showMainMenu();
+            break;
+        case MENU_SETTINGS:
+            break;
+        default:
+            break;
+    }
+}
+
+/* 初始化 */
+void Menu_Init(void)
+{
+    s_state = MENU_MAIN_IDLE;
+    s_mainCursor = 0;
+    s_settingCursor = 0;
+}
+
+/* 处理消息（在主循环中调用） */
+void Menu_HandleMessage(const MSG_T *pMsg)
+{
+    // 使用 msg.h 里定义的 MSG_KEY_SHORT_RELEASE
+    if(pMsg->MsgType != MSG_KEY_SHORT_RELEASE) return;
+    // msg.h 里 MsgData 是 uint32_t 类型，这里转成 uint8_t 即可
+    uint8_t keyId = (uint8_t)pMsg->MsgData;
+
+    switch(s_state) {
+        case MENU_MAIN_IDLE:
+            if(keyId == 0) {  // 确认键进入主菜单
+                s_state = MENU_MAIN;
+                s_mainCursor = 0;
+                showMainMenu();
+            }
+            break;
+
+        case MENU_MAIN:
+            if(keyId == 1) { // 上
+                if(s_mainCursor > 0) s_mainCursor--;
+                else s_mainCursor = 3;
+                showMainMenu();
+            } else if(keyId == 2) { // 下
+                s_mainCursor = (s_mainCursor + 1) % 4;
+                showMainMenu();
+            } else if(keyId == 0) { // 确认
+                switch(s_mainCursor) {
+                    case 0: s_state = MENU_CHECKIN; break;
+                    case 1: s_state = MENU_ENROLL; break;
+                    case 2: s_state = MENU_RECORDS; break;
+                    case 3: s_state = MENU_SETTINGS; s_settingCursor = 0; break;
+                }
+            }
+            break;
+
+        case MENU_SETTINGS:
+            if(keyId == 1) { // 上
+                if(s_settingCursor > 0) s_settingCursor--;
+                else s_settingCursor = 4;
+            } else if(keyId == 2) { // 下
+                s_settingCursor = (s_settingCursor + 1) % 5;
+            } else if(keyId == 0) { // 确认
+                if(s_settingCursor == 4) {
+                    s_state = MENU_MAIN;
+                    showMainMenu();
+                }
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+/* 获取当前状态 */
+MenuState_t Menu_GetState(void)
+{
+    return s_state;
+}
+
+/* 设置状态（外部强行跳转） */
+void Menu_SetState(MenuState_t state)
+{
+    s_state = state;
+    if(state == MENU_MAIN) {
+        s_mainCursor = 0;
+        showMainMenu();
+    }
+}
+
+uint8_t Menu_GetMainCursor(void) { return s_mainCursor; }
+uint8_t Menu_GetSettingCursor(void) { return s_settingCursor; }

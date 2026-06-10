@@ -1,0 +1,56 @@
+#ifndef HC05_H
+#define HC05_H
+
+#include "main.h"  // 包含 HAL 库及 UART 句柄定义
+#include <stdbool.h>
+
+// 初始化模块（传入已初始化的UART句柄）
+void HC05_Init(UART_HandleTypeDef *huart);
+
+// 基础AT通信测试
+bool HC05_TestCommunication(void);
+
+// 获取模块版本信息
+bool HC05_GetVersion(char *version);
+
+// ========== 扫描功能 ==========
+// 扫描第一个设备（仅获取MAC地址）
+bool HC05_ScanFirstDevice(char *addr);
+
+// 扫描所有设备并自动去重，返回设备数量（需先调用此函数，然后通过下面两个函数获取列表）
+uint8_t HC05_ScanAllDevicesWithDeduplication(void);
+
+// 获取上次扫描到的设备总数
+uint8_t HC05_GetScannedDeviceCount(void);
+
+// 获取指定索引设备的MAC地址（标准格式 XX:XX:XX:XX:XX:XX）
+bool HC05_GetScannedDeviceMac(uint8_t index, char *mac_buf);
+
+// 取消正在进行的扫描
+void HC05_CancelInquiry(void);
+
+// ========== 配对/绑定/连接功能 ==========
+// 设置模块工作模式（0=从机，1=主机）
+bool HC05_SetRole(uint8_t role);
+
+// 设置配对密码（默认1234）
+bool HC05_SetPin(const char *pin);
+
+// 与指定MAC地址的设备配对
+// mac_addr: 标准格式 "XX:XX:XX:XX:XX:XX"
+// timeout_ms: 配对超时时间（毫秒，建议15000）
+bool HC05_PairDevice(const char *mac_addr, uint32_t timeout_ms);
+
+// 绑定指定MAC地址的设备（设置自动连接地址）
+bool HC05_BindDevice(const char *mac_addr);
+
+// 连接已配对的设备（需先绑定或直接指定MAC）
+bool HC05_ConnectDevice(const char *mac_addr);
+
+// 断开当前连接
+bool HC05_Disconnect(void);
+
+// 获取当前连接状态（返回字符串如 "CONNECTED" / "DISCONNECTED"）
+bool HC05_GetConnectionStatus(char *status, uint16_t bufSize);
+
+#endif

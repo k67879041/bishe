@@ -1,0 +1,333 @@
+#include "hc05.h"
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static UART_HandleTypeDef *hc05_uart = NULL;
+
+// 扫描设备存储结构
+#define HC05_MAX_SCANNED_DEVICES 10
+typedef struct {
+    char mac_str[18];   // "XX:XX:XX:XX:XX:XX"
+} HC05_DeviceInfo;
+static HC05_DeviceInfo hc05_scanned_devices[HC05_MAX_SCANNED_DEVICES];
+static uint8_t hc05_scanned_device_count = 0;
+
+// ==================== 底层串口读取函数 ====================
+// 读取一行（以'\n'结尾，忽略'\r'），返回读取的字符数，失败返回-1
+static int UART_ReadLine(char *buffer, uint32_t maxLen, uint32_t timeoutMs)
+{
+    uint32_t start = HAL_GetTick();
+    uint16_t idx = 0;
+    memset(buffer, 0, maxLen);
+    while ((HAL_GetTick() - start) < timeoutMs)
+    {
+        if (__HAL_UART_GET_FLAG(hc05_uart, UART_FLAG_RXNE))
+        {
+            uint8_t ch;
+            HAL_UART_Receive(hc05_uart, &ch, 1, 10);
+            if (ch == '\r') continue;
+            if (ch == '\n')
+            {
+                buffer[idx] = '\0';
+                return idx;
+            }
+            if (idx < maxLen - 1)
+                buffer[idx++] = ch;
+        }
+    }
+    return -1;
+}
+
+// ==================== 增强型AT命令（可处理多行响应） ====================
+// 发送命令，等待OK/ERROR，将收到的所有行拼接存入respBuf（可为NULL）
+// 返回true表示收到OK，false表示超时或收到ERROR
+static bool HC05_SendCommand(const char *cmd, char *respBuf, uint16_t bufSize, uint32_t timeoutMs)
+{
+    char fullCmd[64];
+    snprintf(fullCmd, sizeof(fullCmd), "%s\r\n", cmd);
+    HAL_UART_Transmit(hc05_uart, (uint8_t*)fullCmd, strlen(fullCmd), 100);
+    
+    uint32_t start = HAL_GetTick();
+    char line[64];
+    bool ok_received = false;
+    if (respBuf) respBuf[0] = '\0';
+    
+    while ((HAL_GetTick() - start) < timeoutMs)
+    {
+        if (UART_ReadLine(line, sizeof(line), 200) > 0)
+        {
+            // 将收到的行追加到响应缓冲区
+            if (respBuf && strlen(respBuf) + strlen(line) + 3 < bufSize)
+            {
+                strcat(respBuf, line);
+                strcat(respBuf, "\r\n");
+            }
+            if (strstr(line, "OK") != NULL)
+                ok_received = true;
+            else if (strstr(line, "ERROR") != NULL)
+                return false;
+        }
+    }
+    return ok_received;
+}
+
+// ==================== 简化的AT命令（只检查OK，不保存响应） ====================
+static bool HC05_SendAT(const char *cmd, uint32_t timeoutMs)
+{
+    return HC05_SendCommand(cmd, NULL, 0, timeoutMs);
+}
+
+// ==================== 辅助函数 ====================
+// 检查MAC是否已存在（用于去重）
+static bool HC05_IsMacDuplicate(const char *mac_str)
+{
+    for (uint8_t i = 0; i < hc05_scanned_device_count; i++)
+        if (strcmp(hc05_scanned_devices[i].mac_str, mac_str) == 0)
+            return true;
+    return false;
+}
+
+// 将标准MAC "XX:XX:XX:XX:XX:XX" 转换为无冒号字符串 "XXXXXXXXXXXX"
+static void MacRemoveColons(const char *mac_with_colon, char *mac_no_colon)
+{
+    int j = 0;
+    for (int i = 0; mac_with_colon[i] && j < 12; i++)
+        if (mac_with_colon[i] != ':')
+            mac_no_colon[j++] = mac_with_colon[i];
+    mac_no_colon[j] = '\0';
+}
+
+// ==================== 用户API实现 ====================
+void HC05_Init(UART_HandleTypeDef *huart)
+{
+    hc05_uart = huart;
+}
+
+bool HC05_TestCommunication(void)
+{
+    return HC05_SendAT("AT", 1000);
+}
+
+bool HC05_GetVersion(char *version)
+{
+    // 直接发送命令，不经过HC05_SendAT（因为需要解析+VERSION:行）
+    char fullCmd[] = "AT+VERSION?\r\n";
+    HAL_UART_Transmit(hc05_uart, (uint8_t*)fullCmd, strlen(fullCmd), 100);
+    
+    uint32_t start = HAL_GetTick();
+    char line[64];
+    while ((HAL_GetTick() - start) < 1500)
+    {
+        if (UART_ReadLine(line, sizeof(line), 200) > 0)
+        {
+            char *p = strstr(line, "+VERSION:");
+            if (p != NULL)
+            {
+                strcpy(version, p + 9);  // 跳过 "+VERSION:"
+                // 去除末尾空白字符
+                char *end = version + strlen(version) - 1;
+                while (end > version && (*end == '\r' || *end == '\n' || *end == ' '))
+                    *end-- = '\0';
+                return true;
+            }
+            if (strstr(line, "OK") != NULL)
+                break;   // 版本行应在OK之前，若没找到则失败
+        }
+    }
+    return false;
+}
+
+// 扫描第一个设备（返回第一个发现的设备MAC）
+bool HC05_ScanFirstDevice(char *addr)
+{
+    // 直接发送AT+INQ命令，不使用HC05_SendAT（避免消耗数据）
+    char fullCmd[] = "AT+INQ\r\n";
+    HAL_UART_Transmit(hc05_uart, (uint8_t*)fullCmd, strlen(fullCmd), 100);
+    
+    uint32_t start = HAL_GetTick();
+    char line[64];
+    while ((HAL_GetTick() - start) < 8000)   // 扫描总超时8秒
+    {
+        if (UART_ReadLine(line, sizeof(line), 300) > 0)
+        {
+            if (strstr(line, "+INQ:") != NULL)
+            {
+                // 提取原始MAC（带冒号，如 "20E4:6F:F47EF2"）
+                char rawMacWithColon[32] = {0};
+                sscanf(line, "+INQ:%[^,]", rawMacWithColon);
+                
+                // 去掉冒号，得到12位十六进制字符串
+                char rawMac[13] = {0};
+                int idx = 0;
+                for (int i = 0; rawMacWithColon[i] != '\0' && idx < 12; i++)
+                    if (rawMacWithColon[i] != ':')
+                        rawMac[idx++] = rawMacWithColon[i];
+                rawMac[12] = '\0';
+                
+                // 格式化为标准MAC
+                sprintf(addr, "%c%c:%c%c:%c%c:%c%c:%c%c:%c%c",
+                        rawMac[0], rawMac[1],
+                        rawMac[2], rawMac[3],
+                        rawMac[4], rawMac[5],
+                        rawMac[6], rawMac[7],
+                        rawMac[8], rawMac[9],
+                        rawMac[10], rawMac[11]);
+                HC05_CancelInquiry();
+                return true;
+            }
+            if (strstr(line, "OK") != NULL)
+                break;   // 扫描结束且未找到设备
+        }
+    }
+    HC05_CancelInquiry();
+    return false;
+}
+
+// 扫描所有设备，自动去重并保存到内部列表
+uint8_t HC05_ScanAllDevicesWithDeduplication(void)
+{
+    hc05_scanned_device_count = 0;
+    memset(hc05_scanned_devices, 0, sizeof(hc05_scanned_devices));
+    
+    // 直接发送AT+INQ命令
+    char fullCmd[] = "AT+INQ\r\n";
+    HAL_UART_Transmit(hc05_uart, (uint8_t*)fullCmd, strlen(fullCmd), 100);
+    
+    uint32_t start_time = HAL_GetTick();
+    char line[64];
+    const uint32_t scan_timeout = 8000;   // 总超时8秒
+    
+    while ((HAL_GetTick() - start_time) < scan_timeout)
+    {
+        if (UART_ReadLine(line, sizeof(line), 300) > 0)
+        {
+            if (strstr(line, "+INQ:") != NULL)
+            {
+                // 提取原始MAC
+                char rawMacWithColon[32] = {0};
+                if (sscanf(line, "+INQ:%[^,]", rawMacWithColon) != 1)
+                    continue;
+                
+                // 去掉冒号
+                char rawMac[13] = {0};
+                int idx = 0;
+                for (int i = 0; rawMacWithColon[i] != '\0' && idx < 12; i++)
+                    if (rawMacWithColon[i] != ':')
+                        rawMac[idx++] = rawMacWithColon[i];
+                rawMac[12] = '\0';
+                if (strlen(rawMac) != 12) continue;
+                
+                // 格式化为标准MAC
+                char formatted_mac[18] = {0};
+                sprintf(formatted_mac, "%c%c:%c%c:%c%c:%c%c:%c%c:%c%c",
+                        rawMac[0], rawMac[1],
+                        rawMac[2], rawMac[3],
+                        rawMac[4], rawMac[5],
+                        rawMac[6], rawMac[7],
+                        rawMac[8], rawMac[9],
+                        rawMac[10], rawMac[11]);
+                
+                // 去重存储
+                if (!HC05_IsMacDuplicate(formatted_mac) && 
+                    hc05_scanned_device_count < HC05_MAX_SCANNED_DEVICES)
+                {
+                    strcpy(hc05_scanned_devices[hc05_scanned_device_count].mac_str, formatted_mac);
+                    hc05_scanned_device_count++;
+                }
+            }
+            else if (strstr(line, "OK") != NULL)
+                break;
+        }
+    }
+    HC05_CancelInquiry();
+    return hc05_scanned_device_count;
+}
+
+uint8_t HC05_GetScannedDeviceCount(void)
+{
+    return hc05_scanned_device_count;
+}
+
+bool HC05_GetScannedDeviceMac(uint8_t index, char *mac_buf)
+{
+    if (index >= hc05_scanned_device_count || mac_buf == NULL)
+        return false;
+    strcpy(mac_buf, hc05_scanned_devices[index].mac_str);
+    return true;
+}
+
+void HC05_CancelInquiry(void)
+{
+    HC05_SendAT("AT+INQC", 500);
+}
+
+bool HC05_SetRole(uint8_t role)
+{
+    char cmd[16];
+    snprintf(cmd, sizeof(cmd), "AT+ROLE=%d", role);
+    return HC05_SendAT(cmd, 1000);
+}
+
+bool HC05_SetPin(const char *pin)
+{
+    char cmd[32];
+    snprintf(cmd, sizeof(cmd), "AT+PSWD=%s", pin);
+    return HC05_SendAT(cmd, 1000);
+}
+
+bool HC05_PairDevice(const char *mac_addr, uint32_t timeout_ms)
+{
+    char mac_no_colon[13];
+    MacRemoveColons(mac_addr, mac_no_colon);
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "AT+PAIR=%s,%lu", mac_no_colon, timeout_ms / 1000);
+    // 使用HC05_SendCommand，因为配对可能有多个响应行
+    return HC05_SendCommand(cmd, NULL, 0, timeout_ms + 2000);
+}
+
+bool HC05_BindDevice(const char *mac_addr)
+{
+    char mac_no_colon[13];
+    MacRemoveColons(mac_addr, mac_no_colon);
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "AT+BIND=%s", mac_no_colon);
+    return HC05_SendAT(cmd, 1000);
+}
+
+bool HC05_ConnectDevice(const char *mac_addr)
+{
+    char mac_no_colon[13];
+    MacRemoveColons(mac_addr, mac_no_colon);
+    char cmd[64];
+    snprintf(cmd, sizeof(cmd), "AT+CONN=%s", mac_no_colon);
+    return HC05_SendCommand(cmd, NULL, 0, 10000);   // 连接超时10秒
+}
+
+bool HC05_Disconnect(void)
+{
+    return HC05_SendAT("AT+DISC", 2000);
+}
+
+bool HC05_GetConnectionStatus(char *status, uint16_t bufSize)
+{
+    char resp[64] = {0};
+    if (!HC05_SendCommand("AT+STATE?", resp, sizeof(resp), 1000))
+        return false;
+    
+    // 解析响应中的状态行，格式：+STATE: INITIALIZED / CONNECTING / CONNECTED / DISCONNECTED
+    char *p = strstr(resp, "+STATE:");
+    if (p != NULL)
+    {
+        p += 7;
+        while (*p == ' ' || *p == '\r' || *p == '\n') p++;
+        char *end = p;
+        while (*end && *end != '\r' && *end != '\n') end++;
+        uint16_t len = end - p;
+        if (len + 1 > bufSize) len = bufSize - 1;
+        strncpy(status, p, len);
+        status[len] = '\0';
+        return true;
+    }
+    return false;
+}

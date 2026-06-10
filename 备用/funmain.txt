@@ -1,0 +1,383 @@
+/**
+ ******************************************************************************
+ * @file           : FunMain.c
+ * @brief          : 蓝牙考勤系统主控程序（完整版）
+ * @author         :
+ * @date           : 2026-06-08
+ * @version        : V3.0
+ * @description    : 实现完整状态机：初始化→加载数据→主菜单→4个子功能→返回
+ *                   集成 OLED、HC-05、SYN6288、W25Q64、RTC、按键消息队列
+ ******************************************************************************
+ */
+
+#include "FunMain.h"
+#include "bsp_oled.h"
+#include "hc05.h"
+#include "bsp_syn6288.h"
+#include "bsp_w25q64.h"
+#include "bt_db.h"
+#include "attendance.h"
+#include "rtc_drv.h"
+#include "config.h"
+#include "menu.h"
+#include "msg.h"
+#include "key.h"
+#include <stdio.h>
+#include <string.h>
+
+/* 外部句柄（由 main.c 提供） */
+extern I2C_HandleTypeDef hi2c1;
+extern UART_HandleTypeDef huart1;
+extern UART_HandleTypeDef huart2;
+extern SPI_HandleTypeDef hspi1;
+
+/* 系统配置缓存 */
+static SystemConfig_t g_sysConfig;
+
+/* 扫描到的蓝牙设备（临时） */
+#define MAX_SCAN_DEVS 20
+static char g_scannedMacs[MAX_SCAN_DEVS][18];
+static uint8_t g_scannedCount = 0;
+
+/* ==================== 功能函数声明 ==================== */
+static void DoCheckin(void);
+static void DoEnroll(void);
+static void ShowRecords(void);
+static void DoSettings(void);
+
+/* ==================== 辅助函数 ==================== */
+/* 刷新主界面（由菜单调用） */
+static void UpdateIdleDisplay(void)
+{
+    time_t now = RTC_GetTime();
+    char timeStr[20];
+    RTC_FormatTime(now, timeStr, sizeof(timeStr));
+    const char *modeStr = g_sysConfig.auto_mode ? "定时" : "手动";
+    Menu_ShowIdle(timeStr, modeStr);
+}
+
+/* 执行根据菜单状态触发的动作（非阻塞，仅执行一次） */
+static void ExecuteMenuAction(MenuState_t state)
+{
+    switch(state) {
+        case MENU_CHECKIN:
+            DoCheckin();
+            Menu_SetState(MENU_MAIN_IDLE);
+            UpdateIdleDisplay();
+            break;
+        case MENU_ENROLL:
+            DoEnroll();
+            Menu_SetState(MENU_MAIN_IDLE);
+            UpdateIdleDisplay();
+            break;
+        case MENU_RECORDS:
+            ShowRecords();
+            Menu_SetState(MENU_MAIN_IDLE);
+            UpdateIdleDisplay();
+            break;
+        case MENU_SETTINGS:
+            DoSettings();
+            // DoSettings 内部会处理返回，完成后返回 MENU_MAIN_IDLE
+            break;
+        default:
+            break;
+    }
+}
+
+/* ==================== 核心功能实现 ==================== */
+
+/* 1. 开始考勤：扫描 → 匹配 → 播报 → 记录 */
+static void DoCheckin(void)
+{
+    OLED_Clear();
+    OLED_DrawMixedString(0, 0,  "正在扫描蓝牙...", 16, 1);
+    OLED_DrawMixedString(0, 20, "请稍候 8秒", 16, 1);  // Y坐标调整为20，避免拥挤
+    OLED_Update();
+
+    // 扫描设备（内部使用 HC05_ScanAllDevicesWithDeduplication）
+    g_scannedCount = HC05_ScanAllDevicesWithDeduplication();
+    if (g_scannedCount == 0) {
+        OLED_Clear();
+        OLED_DrawMixedString(0, 0,  "未发现蓝牙设备", 16, 1);
+        OLED_DrawMixedString(0, 20, "请确保手机蓝牙已开", 16, 1);
+        OLED_Update();
+        HAL_Delay(2000);
+        return;
+    }
+
+    time_t now = RTC_GetTime();
+    int matched = 0;
+    for (uint8_t i = 0; i < g_scannedCount; i++) {
+        // 解析 MAC 地址字符串
+        uint8_t mac[6];
+        sscanf(g_scannedMacs[i], "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
+               &mac[0], &mac[1], &mac[2], &mac[3], &mac[4], &mac[5]);
+        UserInfo_t user;
+        if (BTDB_FindUserByMAC(mac, &user)) {
+            if (Attendance_AddRecord(user.id, now)) {
+                matched++;
+                if (g_sysConfig.voice_enable) {
+                    char text[64];
+                    snprintf(text, sizeof(text), "%s 签到成功", user.name);
+                    BSP_SYN6288_SendText((uint8_t*)text, strlen(text));
+                }
+                // 显示匹配信息
+                OLED_Clear();
+                OLED_DrawMixedString(0, 0,  "已匹配:", 16, 1);
+                OLED_DrawMixedString(0, 20, user.name, 16, 1);
+                OLED_DrawMixedString(0, 40, g_scannedMacs[i], 16, 1);
+                char info[32];
+                snprintf(info, sizeof(info), "应到:%d 实到:%d",
+                         BTDB_GetUserCount(), Attendance_GetCount());
+                OLED_DrawMixedString(0, 60, info, 16, 1);
+                OLED_Update();
+                HAL_Delay(1500);
+            }
+        }
+    }
+
+    if (matched == 0) {
+        OLED_Clear();
+        OLED_DrawMixedString(0, 0,  "未匹配到任何人员", 16, 1);
+        OLED_DrawMixedString(0, 20, "请先采集蓝牙地址", 16, 1);
+        OLED_Update();
+        HAL_Delay(2000);
+    }
+}
+
+/* 2. 信息采集：扫描一个设备 → 保存到数据库 */
+static void DoEnroll(void)
+{
+    OLED_Clear();
+    OLED_DrawMixedString(0, 0,  "等待手机蓝牙...", 16, 1);
+    OLED_DrawMixedString(0, 20, "请打开手机蓝牙", 16, 1);
+    OLED_DrawMixedString(0, 40, "按确认键扫描", 16, 1);
+    OLED_Update();
+
+    // 等待确认按键（消息驱动，此处简单延时2秒后自动扫描）
+    HAL_Delay(2000);
+    OLED_Clear();
+    OLED_DrawMixedString(0, 0,  "正在扫描设备...", 16, 1);
+    OLED_Update();
+
+    char addr[18];
+    if (!HC05_ScanFirstDevice(addr)) {
+        OLED_Clear();
+        OLED_DrawMixedString(0, 0,  "未发现设备", 16, 1);
+        OLED_Update();
+        HAL_Delay(2000);
+        return;
+    }
+
+    OLED_Clear();
+    OLED_DrawMixedString(0, 0,  "发现设备:", 16, 1);
+    OLED_DrawMixedString(0, 20, addr, 16, 1);
+    OLED_DrawMixedString(0, 40, "输入姓名", 16, 1);
+    OLED_Update();
+
+    // 简化：固定姓名“新用户”，实际可扩展屏幕键盘输入
+    char name[32] = "新用户";
+
+    uint8_t mac[6];
+    sscanf(addr, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx",
+           &mac[0], &mac[1], &mac[2], &mac[3], &mac[4], &mac[5]);
+    UserInfo_t newUser;
+    memcpy(newUser.mac, mac, BT_MAC_LEN);
+    newUser.id = BTDB_GetUserCount() + 1;
+    strcpy(newUser.name, name);
+
+    uint16_t oldCount = BTDB_GetUserCount();
+    UserInfo_t users[MAX_USER_COUNT];
+    BTDB_ReadAllUsers(users, oldCount);
+    memcpy(&users[oldCount], &newUser, sizeof(UserInfo_t));
+
+    OLED_Clear();
+    if (BTDB_WriteAllUsers(users, oldCount + 1)) {
+        OLED_DrawMixedString(0, 0,  "保存成功!", 16, 1);
+    } else {
+        OLED_DrawMixedString(0, 0,  "保存失败!", 16, 1);
+    }
+    OLED_Update();
+    HAL_Delay(2000);
+}
+
+/* 3. 考勤记录：显示最新一条 */
+static void ShowRecords(void)
+{
+    uint16_t total = Attendance_GetCount();
+    if (total == 0) {
+        OLED_Clear();
+        OLED_DrawMixedString(0, 0,  "暂无考勤记录", 16, 1);
+        OLED_Update();
+        HAL_Delay(2000);
+        return;
+    }
+
+    AttendanceRecord_t rec;
+    Attendance_GetRecord(total - 1, &rec);
+    char timeStr[20];
+    RTC_FormatTime(rec.timestamp, timeStr, sizeof(timeStr));
+
+    // 根据 ID 查姓名
+    UserInfo_t users[MAX_USER_COUNT];
+    uint16_t userCount = BTDB_GetUserCount();
+    BTDB_ReadAllUsers(users, userCount);
+    char *name = "未知";
+    for (uint16_t i = 0; i < userCount; i++) {
+        if (users[i].id == rec.userId) {
+            name = users[i].name;
+            break;
+        }
+    }
+
+    OLED_Clear();
+    OLED_DrawMixedString(0, 0,  "最新签到:", 16, 1);
+    OLED_DrawMixedString(0, 20, name, 16, 1);
+    OLED_DrawMixedString(0, 40, timeStr, 16, 1);
+    OLED_Update();
+    HAL_Delay(3000);
+}
+
+/* 4. 系统设置：交互式菜单（非阻塞，使用状态机内循环） */
+static void DoSettings(void)
+{
+    uint8_t exitSetting = 0;
+    uint8_t cursor = Menu_GetSettingCursor();  // 初始光标由 menu.c 维护
+
+    while (!exitSetting) {
+        // 刷新设置界面（传入当前配置值）
+        Menu_ShowSettings(g_sysConfig.auto_mode, g_sysConfig.voice_enable);
+
+        // 等待按键消息（非阻塞，主循环中会调用 Menu_HandleMessage 改变内部光标）
+        // 为避免阻塞整个系统，此处使用短延时并手动处理消息队列
+        uint32_t timeout = HAL_GetTick() + 5000;  // 5秒无操作自动退出
+        while (HAL_GetTick() < timeout) {
+            MSG_T msg;
+            if (vGetMsgNoWait(&msg)) {
+                if (msg.MsgType == MSG_KEY_SHORT_RELEASE) {
+                    uint8_t key = (uint8_t)msg.MsgData;
+                    // 模拟按键事件改变光标和确认
+                    if (key == 1) { // 上
+                        uint8_t cur = Menu_GetSettingCursor();
+                        cur = (cur == 0) ? 4 : cur - 1;
+                        // 直接修改菜单内部光标（因为 Menu_HandleMessage 会在主循环调用，但这里需要立即响应）
+                        // 简单起见，手动更新
+                        // 实际应调用 Menu_HandleMessage，但为避免状态机混乱，这里自己处理
+                        cursor = cur;
+                    } else if (key == 2) { // 下
+                        cursor = (cursor + 1) % 5;
+                    } else if (key == 0) { // 确认
+                        switch (cursor) {
+                            case 0: // 定时考勤开关
+                                g_sysConfig.auto_mode = !g_sysConfig.auto_mode;
+                                Config_Save(&g_sysConfig);
+                                break;
+                            case 1: // 语音播报开关
+                                g_sysConfig.voice_enable = !g_sysConfig.voice_enable;
+                                Config_Save(&g_sysConfig);
+                                break;
+                            case 2: // 清空记录
+                                Attendance_ClearAll();
+                                OLED_Clear();
+                                OLED_DrawMixedString(0, 0,  "考勤记录已清空", 16, 1);
+                                OLED_Update();
+                                HAL_Delay(1000);
+                                break;
+                            case 3: // 时间设置（简化：加1小时）
+                                {
+                                    time_t now = RTC_GetTime();
+                                    now += 3600;
+                                    RTC_SetTime(now);
+                                    OLED_Clear();
+                                    OLED_DrawMixedString(0, 0,  "时间+1小时", 16, 1);
+                                    OLED_Update();
+                                    HAL_Delay(1000);
+                                }
+                                break;
+                            case 4: // 返回上级
+                                exitSetting = 1;
+                                break;
+                        }
+                        // 刷新显示配置变化后的状态
+                        Menu_ShowSettings(g_sysConfig.auto_mode, g_sysConfig.voice_enable);
+                    }
+                }
+            }
+            HAL_Delay(50);
+        }
+        // 超时自动退出
+        exitSetting = 1;
+    }
+    Menu_SetState(MENU_MAIN_IDLE);
+    UpdateIdleDisplay();
+}
+
+/* ==================== 初始化函数 ==================== */
+void vFunInit(void)
+{
+    // 1. 初始化硬件驱动
+    OLED_Init(&hi2c1);
+    HC05_Init(&huart1);
+    BSP_SYN6288_Init();        // 串口2 + BUSY
+    W25Q64_Init();             // SPI Flash
+
+    // 2. 初始化业务模块
+    RTC_Init();                // 软件RTC
+    Config_Init();
+    Config_Load(&g_sysConfig); // 加载系统配置
+    BTDB_Init();               // 加载人员数据库（W25Q64）
+    Attendance_Init();         // 加载考勤记录
+
+    // 3. 初始化菜单和消息
+    Menu_Init();
+    vMsgInit();
+    KEY_Init();                // 按键扫描（使用软件定时器）
+
+    // 4. 显示主界面
+    UpdateIdleDisplay();
+}
+
+/* ==================== 主循环（非阻塞） ==================== */
+void vFunLoop(void)
+{
+    static uint32_t lastAutoCheck = 0;
+    static MenuState_t lastState = MENU_MAIN_IDLE;
+
+    // 1. 处理按键扫描（状态机，会发送消息）
+    KEY_Process();
+
+    // 2. 处理消息队列（按键消息）
+    MSG_T msg;
+    while (vGetMsgNoWait(&msg)) {
+        Menu_HandleMessage(&msg);   // 更新菜单状态和光标
+    }
+
+    // 3. 根据菜单状态执行对应功能（只在状态变化时执行一次）
+    MenuState_t curState = Menu_GetState();
+    if (curState != lastState) {
+        if (curState >= MENU_CHECKIN && curState <= MENU_SETTINGS) {
+            ExecuteMenuAction(curState);
+        }
+        lastState = curState;
+    }
+
+    // 4. 定时自动考勤（每分钟检查一次）
+    if (g_sysConfig.auto_mode && (HAL_GetTick() - lastAutoCheck > 60000)) {
+        lastAutoCheck = HAL_GetTick();
+        time_t now = RTC_GetTime();
+        struct tm *tm = localtime(&now);
+        if (tm->tm_hour == g_sysConfig.auto_hour && tm->tm_min == g_sysConfig.auto_minute) {
+            DoCheckin();   // 自动触发考勤，结束后仍返回主界面
+            UpdateIdleDisplay();
+        }
+    }
+
+    // 5. 定期刷新主界面时间（每秒）
+    static uint32_t lastSec = 0;
+    if (HAL_GetTick() - lastSec > 1000) {
+        lastSec = HAL_GetTick();
+        if (Menu_GetState() == MENU_MAIN_IDLE) {
+            UpdateIdleDisplay();
+        }
+    }
+}
